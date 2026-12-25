@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+syspilot_notes.json
+syspilot_tickets.json
+.env
+
+# Local Claude Code config (machine-specific paths)
+.mcp.json
