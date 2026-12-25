@@ -1,7 +1,7 @@
 # SysPilot 🛠️🤖
 **An AI-powered system health assistant built with the Model Context Protocol (MCP).**
 
-SysPilot is an MCP server that gives an AI assistant (such as Claude) safe, read-only tools to check the health of a local computer, find the real cause of problems (Windows Event Log, physical disk health), diagnose them like an L1 support runbook, **check the device's security against the ASD Essential Eight**, and raise ITIL-style incident tickets with evidence attached.
+SysPilot is an MCP server that gives an AI assistant (such as Claude) safe, read-only tools to check the health of a local computer, find the real cause of problems (Windows Event Log, physical disk health), diagnose them like an L1 support runbook, **check the device's security against the ASD Essential Eight**, and run ITIL-style incident tickets from open to closed with evidence attached.
 
 > Inspired by my infrastructure operations work, where I triaged CPU, memory and disk alerts on production servers. SysPilot lets an AI do the first few minutes of that triage.
 
@@ -21,6 +21,8 @@ SysPilot is an MCP server that gives an AI assistant (such as Claude) safe, read
 | `get_recent_system_errors` | Critical and Error events from the Windows System log: crashes, driver failures, unexpected shutdowns *(Windows)* |
 | `create_incident_ticket` | Raises an ITIL-style incident (INC0000001…) with priority from the impact × urgency matrix and a live diagnosis attached as work notes |
 | `list_incident_tickets` | Lists saved incident tickets, optionally filtered by state |
+| `get_incident_ticket` | Shows one ticket in full: evidence, resolution and the activity history of every change |
+| `update_incident_ticket` | Moves a ticket through its lifecycle (In Progress, On Hold, Resolved, Closed, Canceled), adds work notes and closes duplicates linked to their parent |
 | `security_posture_check` | 🛡️ Checks the PC against the **ASD Essential Eight** plus baseline hardening (antivirus, firewall, BitLocker, Secure Boot, UAC, Remote Desktop, SMBv1), with PASS / WARN / FAIL, evidence, why it matters and how to fix *(Windows)* |
 
 ## 🛡️ Security posture check (v1.4): Essential Eight aligned
@@ -41,6 +43,25 @@ It also checks antivirus, firewall profiles, BitLocker / device encryption, Secu
 
 > **Honest scope:** this is an indicative self-check of one device, not a formal Essential Eight assessment, and it does not assign a maturity level. Anything it can't verify without admin rights is reported as UNKNOWN or MANUAL instead of guessed.
 
+## 🎫 Incident lifecycle (v1.5)
+SysPilot follows the same rules as a ServiceNow-style incident, so the AI can't skip steps:
+
+```
+New ──► In Progress ◄──► On Hold
+ │           │               │
+ └───────────┴──► Resolved ◄─┘ ──► Closed (final)
+                     │
+                     └──► In Progress (reopen if the fix didn't hold)
+Any open state ──► Canceled (final)
+```
+
+- **Resolving needs resolution notes** (what fixed it), and a ticket can't jump from New straight to Closed
+- **Closed and Canceled are final**: raise a new ticket if the problem comes back
+- **Duplicates** close with a link to the parent ticket, and the parent records the duplicate too
+- Every change is kept in the ticket's **activity history** with a timestamp
+
+This feature came from testing: when Claude raised tickets for my laptop's failed security controls, it noticed an earlier ticket covering the same issue and pointed out that SysPilot couldn't close or link tickets. v1.5 closes that gap.
+
 ## 🎯 What makes SysPilot different
 Windows already has Task Manager, `perfmon /report`, `chkdsk` and `powercfg`. SysPilot is not a replacement for them; it makes system triage **AI-native and safe**:
 
@@ -51,7 +72,7 @@ Windows already has Task Manager, `perfmon /report`, `chkdsk` and `powercfg`. Sy
 | Several need admin rights, and some modify the system or force a restart | Read-only by design; no admin; nothing that repairs, deletes or restarts |
 | `perfmon /report` takes 60 seconds | Answers in 1–2 seconds |
 | Shows numbers | `diagnose` finds the problem **and** suggests the next step |
-| No follow-up | Raises an ITIL incident ticket with the evidence attached |
+| No follow-up | Raises an ITIL incident ticket with the evidence attached, then tracks it to resolution |
 | Security settings are spread across many screens | One Essential Eight aligned report with evidence and fixes |
 
 **Deliberate design decision:** SysPilot does *not* expose tools like `chkdsk /f`, `sfc /scannow` or `mdsched`. With AI agents, the key question isn't only what the AI *can* do, but what it *shouldn't* be allowed to do.
@@ -114,6 +135,9 @@ Add this to `claude_desktop_config.json` (Settings → Developer → Edit Config
 - "Is my laptop secure? Check it against the Essential Eight."
 - "What are the top 3 security fixes I should make?"
 - "Run a security check and raise a Security ticket for anything that failed."
+- "I fixed the admin account issue. Resolve that ticket with a note on what I did."
+- "Close INC0000002 as a duplicate of INC0000003."
+- "Show me the full history of INC0000004."
 
 ## 🔒 Safety
 - Monitoring tools are **read-only**: they only report information and never change or stop anything
@@ -140,6 +164,7 @@ Add this to `claude_desktop_config.json` (Settings → Developer → Edit Config
 - [x] Windows Event Log and physical disk health tools (v1.3)
 - [x] ITIL-style incident tickets with priority matrix (v1.3)
 - [x] Security posture check aligned to the ASD Essential Eight (v1.4)
+- [x] Full incident lifecycle: work notes, resolve, close, reopen, duplicates, history (v1.5)
 - [ ] Smart event triage: group duplicate events and label known-benign vs investigate
 - [ ] "What changed?" root-cause timeline (updates, installs and service changes vs errors)
 - [ ] Add a runbook search tool

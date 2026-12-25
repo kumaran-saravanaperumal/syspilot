@@ -1,5 +1,5 @@
 r"""
-SysPilot v1.4 - a beginner-friendly MCP server (no cloud needed)
+SysPilot v1.5 - a beginner-friendly MCP server (no cloud needed)
 ===============================================================
 
 What this is:
@@ -399,6 +399,10 @@ def _load_tickets() -> list[dict]:
     return []
 
 
+def _save_tickets(tickets: list[dict]) -> None:
+    TICKETS_FILE.write_text(json.dumps(tickets, indent=2), encoding="utf-8")
+
+
 @mcp.tool()
 def create_incident_ticket(short_description: str, impact: int = 3, urgency: int = 3,
                            category: str = "Hardware") -> dict:
@@ -436,8 +440,9 @@ def create_incident_ticket(short_description: str, impact: int = 3, urgency: int
                                 if c["status"] == "FAIL"],
             "error": posture.get("error"),
         }
+    ticket["history"] = [{"at": ticket["opened_at"], "action": "Opened", "to_state": "New"}]
     tickets.append(ticket)
-    TICKETS_FILE.write_text(json.dumps(tickets, indent=2), encoding="utf-8")
+    _save_tickets(tickets)
     return ticket
 
 
@@ -448,9 +453,130 @@ def list_incident_tickets(state: str = "") -> list[dict]:
     tickets = _load_tickets()
     if state:
         tickets = [t for t in tickets if t["state"].lower() == state.lower()]
-    return [{"number": t["number"], "opened_at": t["opened_at"], "priority": t["priority"],
-             "state": t["state"], "short_description": t["short_description"]}
-            for t in reversed(tickets)]
+    rows = []
+    for t in reversed(tickets):
+        row = {"number": t["number"], "opened_at": t["opened_at"], "priority": t["priority"],
+               "state": t["state"], "short_description": t["short_description"]}
+        if t.get("duplicate_of"):
+            row["duplicate_of"] = t["duplicate_of"]
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------
+# TOOLS 15 & 16: ticket lifecycle (New -> In Progress -> Resolved -> Closed)
+# ---------------------------------------------------------------
+# Same rules as a ServiceNow-style incident: you can't jump from New straight
+# to Closed, resolving needs resolution notes, Closed and Canceled are final,
+# and a Resolved ticket can be reopened if the fix didn't work.
+_STATES = ["New", "In Progress", "On Hold", "Resolved", "Closed", "Canceled"]
+_TRANSITIONS = {
+    "New": {"In Progress", "On Hold", "Resolved", "Canceled"},
+    "In Progress": {"On Hold", "Resolved", "Canceled"},
+    "On Hold": {"In Progress", "Resolved", "Canceled"},
+    "Resolved": {"Closed", "In Progress"},
+    "Closed": set(),
+    "Canceled": set(),
+}
+
+
+def _ticket_number(text: str) -> str:
+    """Accept 'INC0000003', 'inc3' or '3' and return 'INC0000003' ('' if invalid)."""
+    raw = str(text).strip().upper().removeprefix("INC")
+    return f"INC{int(raw):07d}" if raw.isdigit() and 0 < int(raw) < 10_000_000 else ""
+
+
+def _find_ticket(tickets: list[dict], number: str):
+    return next((t for t in tickets if t["number"] == number), None)
+
+
+@mcp.tool()
+def get_incident_ticket(number: str) -> dict:
+    """Show one incident ticket in full: state, priority, evidence (work notes),
+    resolution and the activity history of every change. number: e.g. INC0000003."""
+    num = _ticket_number(number)
+    ticket = _find_ticket(_load_tickets(), num) if num else None
+    if not ticket:
+        return {"error": f"Ticket '{number}' not found. Use list_incident_tickets to see valid numbers."}
+    return ticket
+
+
+@mcp.tool()
+def update_incident_ticket(number: str, state: str = "", work_note: str = "",
+                           resolution_notes: str = "", duplicate_of: str = "") -> dict:
+    """Move an incident ticket through its lifecycle, like ServiceNow.
+    state: In Progress, On Hold, Resolved, Closed or Canceled. Allowed moves:
+    New -> In Progress / On Hold / Resolved / Canceled; In Progress <-> On Hold;
+    Resolved -> Closed (or back to In Progress to reopen). Closed and Canceled are final.
+    resolution_notes: required when setting Resolved (what fixed it).
+    work_note: add a progress note, with or without a state change.
+    duplicate_of: close this ticket as a duplicate of another (e.g. INC0000003);
+    both tickets record the link. Saved locally; nothing is sent anywhere."""
+    num = _ticket_number(number)
+    tickets = _load_tickets()
+    ticket = _find_ticket(tickets, num) if num else None
+    if not ticket:
+        return {"error": f"Ticket '{number}' not found. Use list_incident_tickets to see valid numbers."}
+    work_note, resolution_notes = work_note.strip()[:1000], resolution_notes.strip()[:1000]
+    if not (state.strip() or work_note or duplicate_of.strip()):
+        return {"error": "Nothing to update: give a state, a work_note or duplicate_of."}
+
+    current = ticket["state"]
+    if current in ("Closed", "Canceled"):
+        return {"error": f"{num} is {current}, which is final. Raise a new ticket if the problem is back."}
+    now = datetime.now().isoformat(timespec="seconds")
+    history = ticket.setdefault("history", [])
+
+    if duplicate_of.strip():
+        parent_num = _ticket_number(duplicate_of)
+        parent = _find_ticket(tickets, parent_num) if parent_num else None
+        if not parent:
+            return {"error": f"Parent ticket '{duplicate_of}' not found."}
+        if parent_num == num:
+            return {"error": "A ticket can't be a duplicate of itself."}
+        if parent["state"] == "Canceled":
+            return {"error": f"{parent_num} is Canceled; link the duplicate to an active ticket instead."}
+        note = resolution_notes or f"Duplicate of {parent_num}: tracked there."
+        ticket.update({"state": "Closed", "close_code": "Duplicate", "duplicate_of": parent_num,
+                       "resolution_notes": note, "closed_at": now, "updated_at": now})
+        history.append({"at": now, "action": "Closed as duplicate", "from_state": current,
+                        "to_state": "Closed", "note": note + (f" | {work_note}" if work_note else "")})
+        parent.setdefault("history", []).append(
+            {"at": now, "action": "Duplicate linked", "note": f"{num} was closed as a duplicate of this ticket."})
+        parent.setdefault("duplicates", []).append(num)
+        parent["updated_at"] = now
+        _save_tickets(tickets)
+        return {"updated": num, "message": f"{num} closed as a duplicate of {parent_num}.", "ticket": ticket}
+
+    if state.strip():
+        target = next((s for s in _STATES if s.lower() == state.strip().lower()), None)
+        if not target:
+            return {"error": f"Unknown state '{state}'. Use one of: {', '.join(_STATES[1:])}."}
+        if target == current:
+            return {"error": f"{num} is already {current}."}
+        if target not in _TRANSITIONS[current]:
+            allowed = ", ".join(sorted(_TRANSITIONS[current])) or "none (final)"
+            hint = " Resolve it first, with resolution notes." if target == "Closed" else ""
+            return {"error": f"Can't move {num} from {current} to {target}. Allowed: {allowed}.{hint}"}
+        if target == "Resolved" and not resolution_notes:
+            return {"error": "resolution_notes are required to resolve a ticket: say what fixed it."}
+        ticket["state"] = target
+        if target == "Resolved":
+            ticket.update({"resolution_notes": resolution_notes, "resolved_at": now})
+        elif target == "Closed":
+            ticket.update({"close_code": ticket.get("close_code", "Solved"), "closed_at": now})
+        elif target == "In Progress" and current == "Resolved":
+            ticket.pop("resolved_at", None)   # reopened: the earlier fix didn't hold
+        history.append({"at": now, "action": "Reopened" if current == "Resolved" and target == "In Progress"
+                        else "State changed", "from_state": current, "to_state": target,
+                        **({"note": work_note} if work_note else {}),
+                        **({"resolution": resolution_notes} if target == "Resolved" else {})})
+    else:
+        history.append({"at": now, "action": "Work note", "note": work_note})
+
+    ticket["updated_at"] = now
+    _save_tickets(tickets)
+    return {"updated": num, "state": ticket["state"], "ticket": ticket}
 
 
 # ---------------------------------------------------------------
